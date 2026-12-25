@@ -90,6 +90,17 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
             endForeground();
         }
     };
+    /** 前台期间每 30 秒把胶囊上的剩余时间刷一遍，后台立即停，只改一个 TextView。 */
+    private final Runnable iconRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!foreground || closing) {
+                return;
+            }
+            refreshLauncherIcon();
+            handler.postDelayed(this, 30_000L);
+        }
+    };
 
     Guard(XposedModule module, Application app) {
         this.module = module;
@@ -181,6 +192,9 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         foreground = false;
         fgStart = 0L;
         handler.removeCallbacks(tickRunnable);
+        handler.removeCallbacks(iconRefreshRunnable);
+        stopLimitRefresh();
+        stopWarnCountdown();
     }
 
     // ------------------------------------------------ 生命周期
@@ -204,6 +218,8 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
             resumedCount++;
             handler.removeCallbacks(backgroundRunnable);
             ensureLauncherIcon(activity);
+            handler.removeCallbacks(iconRefreshRunnable);
+            handler.postDelayed(iconRefreshRunnable, 30_000L);
 
             if (!foreground) {
                 resetIfNewDay();
@@ -281,12 +297,14 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
                 return;
             }
             ViewGroup root = (ViewGroup) decor;
-            if (root.findViewById(ICON_ID) != null) {
+            View exist = root.findViewById(ICON_ID);
+            if (exist instanceof TextView) {
+                ((TextView) exist).setText("时长 " + shortRemain());
                 return;
             }
             TextView icon = new TextView(activity);
             icon.setId(ICON_ID);
-            icon.setText("时长");
+            icon.setText("时长 " + shortRemain());
             icon.setTextSize(11f);
             icon.setTextColor(0xFFFFFFFF);
             icon.setGravity(Gravity.CENTER);
@@ -317,6 +335,24 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         }
     }
 
+    /** 把胶囊上的剩余时间刷新一下（只在 resume / 关弹窗时调用，不轮询）。 */
+    private void refreshLauncherIcon() {
+        try {
+            Activity activity = currentActivity();
+            if (activity == null) {
+                return;
+            }
+            View decor = activity.getWindow().getDecorView();
+            if (decor instanceof ViewGroup) {
+                View v = ((ViewGroup) decor).findViewById(ICON_ID);
+                if (v instanceof TextView) {
+                    ((TextView) v).setText("时长 " + shortRemain());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private void removeLauncherIcon(Activity activity) {
         try {
             View decor = activity.getWindow().getDecorView();
@@ -338,9 +374,50 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         foreground = false;
         fgStart = 0L;
         handler.removeCallbacks(tickRunnable);
+        handler.removeCallbacks(iconRefreshRunnable);
+        stopLimitRefresh();
         stopWarnCountdown();
         persist();
         log("background, used=" + (usedBase / 1000L) + "s");
+    }
+
+    // ------------------------------------------------ 数值格式化
+
+    private static String fmt(long ms) {
+        long total = Math.max(0L, ms) / 1000L;
+        long m = total / 60L;
+        long s = total % 60L;
+        if (m <= 0) {
+            return s + " 秒";
+        }
+        return m + " 分 " + s + " 秒";
+    }
+
+    /** 胶囊上显示的短标签：剩 28分 / 剩 45秒。 */
+    private String shortRemain() {
+        long remain = Math.max(0L, quota() - usedNow()) / 1000L;
+        if (remain >= 60L) {
+            return "剩 " + (remain / 60L) + "分";
+        }
+        return "剩 " + remain + "秒";
+    }
+
+    /** 调时长框顶部的实时状态：已用多久、还剩多久、配额多少。 */
+    private String statusText() {
+        long used = Math.max(0L, usedNow());
+        long q = quota();
+        long remain = Math.max(0L, q - used);
+        StringBuilder sb = new StringBuilder();
+        sb.append("本次已用　").append(fmt(used)).append('\n');
+        sb.append("剩余　").append(fmt(remain)).append('\n');
+        sb.append("配额　").append(q / 60000L).append(" 分钟");
+        if (extraMs > 0L) {
+            sb.append("（含加时 ").append(extraMs / 60000L).append(" 分钟）");
+        }
+        if (!foreground) {
+            sb.append("\n（当前不在前台，计时已暂停）");
+        }
+        return sb.toString();
     }
 
     // ------------------------------------------------ 调时长对话框
@@ -350,14 +427,20 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
             return;
         }
 
+        // 上半部分：当前剩余 / 已用 / 配额，弹窗可见期间每秒刷新
+        final TextView status = new TextView(activity);
+        status.setPadding(60, 36, 60, 20);
+        status.setTextSize(15f);
+        status.setText(statusText());
+
         final TextView label = new TextView(activity);
-        label.setPadding(60, 40, 60, 10);
+        label.setPadding(60, 0, 60, 10);
         final int[] minutes = {(int) (limitMs / 60000L)};
         label.setText("限制时长：" + minutes[0] + " 分钟");
 
         SeekBar bar = new SeekBar(activity);
         bar.setMax(119);
-        bar.setProgress(minutes[0] - 1);
+        bar.setProgress(Math.max(0, Math.min(119, minutes[0] - 1)));
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
@@ -376,6 +459,7 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
 
         android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
         box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.addView(status);
         box.addView(label);
         box.addView(bar);
 
@@ -390,26 +474,74 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
                         usedBase = 0L;
                         extraMs = 0L;
                         warnedQuota = -1L;
+                        if (!foreground) {
+                            foreground = true;
+                        }
                         fgStart = SystemClock.elapsedRealtime();
                         persist();
                         log("limit set to " + minutes[0] + "min, counter reset");
+                        refreshLauncherIcon();
+                        toast("已生效：限制 " + minutes[0] + " 分钟，从 0 重新计时（剩余 " + fmt(quota()) + "）");
                         schedule();
                     }
                 })
                 .setNegativeButton("不调整", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d0, int which) {
+                        toast("未修改：仍按 " + (quota() / 60000L) + " 分钟计时，剩余 " + fmt(quota() - usedNow()));
                         schedule();
                     }
                 })
                 .create();
+        d.setOnDismissListener(d0 -> {
+            stopLimitRefresh();
+            refreshLauncherIcon();
+        });
         try {
             d.show();
             limitDialogShown = true;
+            limitStatus = status;
+            startLimitRefresh();
         } catch (Throwable t) {
             // 窗口还没就绪时不吞掉入口，下次 resume 再试
             limitDialogShown = false;
             log("limit dialog failed: " + t);
+        }
+    }
+
+    /** 只在调时长框可见期间每秒刷新一次状态，关掉即停。 */
+    private TextView limitStatus;
+
+    private final Runnable limitRefreshRunnable = new Runnable() {
+        @Override
+        public void run() {
+            TextView tv = limitStatus;
+            if (tv == null || !foreground) {
+                return;
+            }
+            try {
+                tv.setText(statusText());
+            } catch (Throwable ignored) {
+            }
+            handler.postDelayed(this, 1000L);
+        }
+    };
+
+    private void startLimitRefresh() {
+        handler.removeCallbacks(limitRefreshRunnable);
+        handler.postDelayed(limitRefreshRunnable, 1000L);
+    }
+
+    private void stopLimitRefresh() {
+        handler.removeCallbacks(limitRefreshRunnable);
+        limitStatus = null;
+    }
+
+    private void toast(String text) {
+        try {
+            Toast.makeText(app, text, Toast.LENGTH_LONG).show();
+        } catch (Throwable t) {
+            log("toast failed: " + t);
         }
     }
 
@@ -530,10 +662,10 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         }
     }
 
-    private static String warnMessage(long remainMs) {
+    private String warnMessage(long remainMs) {
         return String.format(Locale.CHINA,
-                "还剩 %d 秒，到点将自动关闭快手极速版。\n现在计时仍在继续。",
-                Math.max(0L, remainMs / 1000L));
+                "本次已用 %s　配额 %d 分钟\n还剩 %s，到点将自动关闭快手极速版。\n现在计时仍在继续。",
+                fmt(usedNow()), quota() / 60000L, fmt(remainMs));
     }
 
     /** 只在这个弹窗可见期间每秒刷新一次剩余秒数，弹窗关掉即停，不会常驻。 */
@@ -564,6 +696,10 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         warnDialog = null;
         persist();
         log("extended, quota=" + (quota() / 60000L) + "min");
+        refreshLauncherIcon();
+        handler.removeCallbacks(iconRefreshRunnable);
+        handler.postDelayed(iconRefreshRunnable, 30_000L);
+        toast("已延长 " + (limitMs / 60000L) + " 分钟，剩余 " + fmt(quota() - usedNow()));
         schedule();
     }
 
@@ -591,6 +727,8 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         closing = true;
         handler.removeCallbacks(tickRunnable);
         handler.removeCallbacks(backgroundRunnable);
+        handler.removeCallbacks(iconRefreshRunnable);
+        stopLimitRefresh();
         stopWarnCountdown();
         log("closing app: " + reason);
 
