@@ -96,6 +96,30 @@ public final class Module extends XposedModule {
 
     /** 音量上 + 下同时按下呼出调整菜单；独立 try，失败不影响弹窗与计时。 */
     private void hookKeyMenu() {
+        // 主通路：音量键在系统 fallback 处理器里被消费，这里拦截最可靠
+        try {
+            Class<?> cls = Class.forName("android.view.PhoneFallbackEventHandler");
+            java.lang.reflect.Method m = cls.getDeclaredMethod("dispatchKeyEvent", KeyEvent.class);
+            m.setAccessible(true);
+            hook(m).setId("nebula-vol-fallback")
+                    .setPriority(XposedInterface.PRIORITY_DEFAULT)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object arg = chain.getArg(0);
+                        if (arg instanceof KeyEvent) {
+                            Guard g = guard;
+                            if (g != null && g.onKeyEvent((KeyEvent) arg)) {
+                                return true;
+                            }
+                        }
+                        return chain.proceed();
+                    });
+            safeLog(Log.INFO, "volume combo hook installed (fallback handler)");
+        } catch (Throwable t) {
+            safeLog(Log.WARN, "fallback handler hook failed: " + t);
+        }
+
+        // 备用通路：部分机型会走 Activity 的按键派发
         try {
             hook(Activity.class.getDeclaredMethod("dispatchKeyEvent", KeyEvent.class))
                     .setId("nebula-key-menu")
@@ -112,7 +136,7 @@ public final class Module extends XposedModule {
                         return chain.proceed();
                     });
         } catch (Throwable t) {
-            safeLog(Log.WARN, "key menu hook failed: " + t);
+            safeLog(Log.WARN, "activity key hook failed: " + t);
         }
     }
 

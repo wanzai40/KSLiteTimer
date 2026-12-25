@@ -6,12 +6,17 @@ import android.app.Application;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.SharedPreferences;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -198,6 +203,7 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
             remember(activity);
             resumedCount++;
             handler.removeCallbacks(backgroundRunnable);
+            ensureLauncherIcon(activity);
 
             if (!foreground) {
                 resetIfNewDay();
@@ -249,9 +255,78 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
     @Override
     public void onActivityDestroyed(Activity activity) {
         forget(activity);
+        removeLauncherIcon(activity);
         WeakReference<Activity> ref = current;
         if (ref != null && ref.get() == activity) {
             current = null;
+        }
+    }
+
+    // ------------------------------------------------ 界面上的入口图标
+
+    private static final int ICON_ID = 0x4B53001;
+
+    private int dp(Activity activity, int value) {
+        return (int) (value * activity.getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /**
+     * 在解当前界面上挂一个半透明小按钮，点一下就能调时长。
+     * 只是一个静态 View，不刷新、不轮询，几乎零开销。
+     */
+    private void ensureLauncherIcon(Activity activity) {
+        try {
+            View decor = activity.getWindow().getDecorView();
+            if (!(decor instanceof ViewGroup)) {
+                return;
+            }
+            ViewGroup root = (ViewGroup) decor;
+            if (root.findViewById(ICON_ID) != null) {
+                return;
+            }
+            TextView icon = new TextView(activity);
+            icon.setId(ICON_ID);
+            icon.setText("时长");
+            icon.setTextSize(11f);
+            icon.setTextColor(0xFFFFFFFF);
+            icon.setGravity(Gravity.CENTER);
+            int ph = dp(activity, 9);
+            int pv = dp(activity, 6);
+            icon.setPadding(ph, pv, ph, pv);
+
+            GradientDrawable bg = new GradientDrawable();
+            bg.setColor(0x99000000);
+            bg.setCornerRadius(dp(activity, 14));
+            icon.setBackground(bg);
+            icon.setAlpha(0.75f);
+            icon.setFocusable(false);
+            icon.setClickable(true);
+            icon.setOnClickListener(v -> reopenLimitDialog());
+
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.topMargin = dp(activity, 96);
+            lp.rightMargin = dp(activity, 4);
+            root.addView(icon, lp);
+            icon.bringToFront();
+            log("launcher icon attached: " + activity.getClass().getName());
+        } catch (Throwable t) {
+            log("launcher icon failed: " + t);
+        }
+    }
+
+    private void removeLauncherIcon(Activity activity) {
+        try {
+            View decor = activity.getWindow().getDecorView();
+            if (decor instanceof ViewGroup) {
+                View v = ((ViewGroup) decor).findViewById(ICON_ID);
+                if (v != null) {
+                    ((ViewGroup) decor).removeView(v);
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -274,7 +349,6 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         if (activity == null || activity.isFinishing()) {
             return;
         }
-        limitDialogShown = true;
 
         final TextView label = new TextView(activity);
         label.setPadding(60, 40, 60, 10);
@@ -331,7 +405,10 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
                 .create();
         try {
             d.show();
+            limitDialogShown = true;
         } catch (Throwable t) {
+            // 窗口还没就绪时不吞掉入口，下次 resume 再试
+            limitDialogShown = false;
             log("limit dialog failed: " + t);
         }
     }
