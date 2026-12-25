@@ -60,10 +60,26 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
 
     private WeakReference<Activity> current;
     private AlertDialog dialog;
+    private AlertDialog warnDialog;
     private boolean closing = false;
     private boolean limitDialogShown = false;
 
     private final Runnable tickRunnable = this::schedule;
+    private final Runnable warnCountdownRunnable = new Runnable() {
+        @Override
+        public void run() {
+            AlertDialog d = warnDialog;
+            if (d == null || !d.isShowing() || closing || !foreground) {
+                return;
+            }
+            long remain = Math.max(0L, quota() - usedNow());
+            try {
+                d.setMessage(warnMessage(remain));
+            } catch (Throwable ignored) {
+            }
+            handler.postDelayed(this, 1000L);
+        }
+    };
     private final Runnable backgroundRunnable = () -> {
         if (resumedCount == 0) {
             endForeground();
@@ -203,6 +219,10 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
                 showExhaustedDialog(activity);
                 return;
             }
+            AlertDialog wd = warnDialog;
+            if (wd != null && wd.isShowing()) {
+                startWarnCountdown();
+            }
             schedule();
         } catch (Throwable t) {
             log("onResume failed: " + t);
@@ -243,6 +263,7 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         foreground = false;
         fgStart = 0L;
         handler.removeCallbacks(tickRunnable);
+        stopWarnCountdown();
         persist();
         log("background, used=" + (usedBase / 1000L) + "s");
     }
@@ -317,6 +338,9 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
 
     /** 计时过程中从提醒弹窗再次打开调时长框。 */
     private void reopenLimitDialog() {
+        stopWarnCountdown();
+        warnDialog = null;
+        dialog = null;
         limitDialogShown = false;
         Activity activity = currentActivity();
         if (activity != null && !activity.isFinishing()) {
@@ -384,6 +408,8 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         boolean needWarn = warnedQuota != quota;
         if (needWarn && used >= warnAt) {
             onWarn();
+            // 弹窗不是终点：继续排期到“到点关闭”，弹窗期间计时照常推进
+            schedule();
             return;
         }
         long target = needWarn ? warnAt : quota;
@@ -405,9 +431,7 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         int extendMin = (int) (limitMs / 60000L);
         AlertDialog d = new AlertDialog.Builder(activity)
                 .setTitle("使用时长提醒")
-                .setMessage(String.format(Locale.CHINA,
-                        "还剩 %d 秒，到点将自动关闭快手极速版。",
-                        Math.max(1L, remainMs / 1000L)))
+                .setMessage(warnMessage(remainMs))
                 .setCancelable(false)
                 .setPositiveButton("延长 " + extendMin + " 分钟", (d0, w) -> extend())
                 .setNeutralButton("调整时长", (d0, w) -> reopenLimitDialog())
@@ -417,13 +441,32 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
                 })
                 .create();
         dialog = d;
+        warnDialog = d;
         try {
             d.show();
+            startWarnCountdown();
             log("warn dialog shown, remain=" + (remainMs / 1000L) + "s");
         } catch (Throwable t) {
             log("warn dialog failed: " + t);
+            warnDialog = null;
             schedule();
         }
+    }
+
+    private static String warnMessage(long remainMs) {
+        return String.format(Locale.CHINA,
+                "还剩 %d 秒，到点将自动关闭快手极速版。\n现在计时仍在继续。",
+                Math.max(0L, remainMs / 1000L));
+    }
+
+    /** 只在这个弹窗可见期间每秒刷新一次剩余秒数，弹窗关掉即停，不会常驻。 */
+    private void startWarnCountdown() {
+        handler.removeCallbacks(warnCountdownRunnable);
+        handler.postDelayed(warnCountdownRunnable, 1000L);
+    }
+
+    private void stopWarnCountdown() {
+        handler.removeCallbacks(warnCountdownRunnable);
     }
 
     private void onExhausted() {
@@ -440,6 +483,8 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         extraMs += limitMs;
         warnedQuota = -1L;
         handler.removeCallbacks(backgroundRunnable);
+        stopWarnCountdown();
+        warnDialog = null;
         persist();
         log("extended, quota=" + (quota() / 60000L) + "min");
         schedule();
@@ -469,7 +514,18 @@ final class Guard implements Application.ActivityLifecycleCallbacks {
         closing = true;
         handler.removeCallbacks(tickRunnable);
         handler.removeCallbacks(backgroundRunnable);
+        stopWarnCountdown();
         log("closing app: " + reason);
+
+        AlertDialog wd = warnDialog;
+        warnDialog = null;
+        dialog = null;
+        if (wd != null && wd.isShowing()) {
+            try {
+                wd.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
 
         Activity activity = currentActivity();
         if (activity != null) {
